@@ -650,14 +650,15 @@ impl RecordingController {
         if self.finalizer.lock().is_some() {
             return Ok(self.snapshot());
         }
-        let mut runtime = match self.runtime.lock().take() {
-            Some(runtime) => runtime,
-            None => return Ok(self.snapshot()),
-        };
-        {
+        let mut runtime = {
+            let mut active = self.runtime.lock();
             let mut snapshot = self.snapshot.lock();
+            if active.is_none() {
+                return Ok(snapshot.clone());
+            }
             snapshot.state = transition(snapshot.state, RecordingEvent::Stop)?;
-        }
+            active.take().expect("active runtime checked under lock")
+        };
         self.capture_prompt.lock().take();
         close_capture_prompt_window(app);
         emit_snapshot(app, &self.snapshot);

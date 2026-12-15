@@ -189,14 +189,14 @@ fn concurrent_window_and_tray_stop_finalize_once() {
         snapshot.active_duration_ms = 200;
     }
 
+    let from_tray = stop_in_background(app.handle(), Arc::clone(&recorder));
     let from_window = tauri::async_runtime::block_on(stop_recording(
         app.handle().clone(),
         app.state::<AppState>(),
     ))
     .unwrap();
     assert_eq!(from_window.state, RecordingState::Finalizing);
-    tauri::async_runtime::block_on(stop_in_background(app.handle(), Arc::clone(&recorder)))
-        .unwrap();
+    tauri::async_runtime::block_on(from_tray).unwrap();
     assert_eq!(recorder.snapshot().state, RecordingState::Finalizing);
     assert!(storage.list_recordings().unwrap().is_empty());
     release.send_timeout((), Duration::from_secs(15)).unwrap();
