@@ -56,6 +56,21 @@ const CAPTURE_PROMPT_WIDTH: f64 = 420.0;
 const CAPTURE_PROMPT_MIN_HEIGHT: f64 = 170.0;
 const CAPTURE_PROMPT_MAX_HEIGHT: f64 = 320.0;
 
+#[derive(Default)]
+struct MeterPeak(f32);
+
+impl MeterPeak {
+    fn observe(&mut self, level: f32) {
+        if level.is_finite() {
+            self.0 = self.0.max(level.clamp(0.0, 1.0));
+        }
+    }
+
+    fn take(&mut self) -> f32 {
+        std::mem::take(&mut self.0)
+    }
+}
+
 struct AppState {
     storage: Arc<Storage>,
     recorder: Arc<RecordingController>,
@@ -635,14 +650,15 @@ impl RecordingController {
         if self.finalizer.lock().is_some() {
             return Ok(self.snapshot());
         }
-        let mut runtime = match self.runtime.lock().take() {
-            Some(runtime) => runtime,
-            None => return Ok(self.snapshot()),
-        };
-        {
+        let mut runtime = {
+            let mut active = self.runtime.lock();
             let mut snapshot = self.snapshot.lock();
+            if active.is_none() {
+                return Ok(snapshot.clone());
+            }
             snapshot.state = transition(snapshot.state, RecordingEvent::Stop)?;
-        }
+            active.take().expect("active runtime checked under lock")
+        };
         self.capture_prompt.lock().take();
         close_capture_prompt_window(app);
         emit_snapshot(app, &self.snapshot);
@@ -953,6 +969,9 @@ fn recording_worker(
     let mut system_connected;
     let mut microphone_connected;
     let mut last_emit = Instant::now();
+    let mut system_peak = MeterPeak::default();
+    let mut microphone_peak = MeterPeak::default();
+    let mut system_health_flag = Arc::clone(&system_health.lock());
     let mut last_disk_check = Instant::now();
     let mut was_paused = false;
     let mut microphone_epoch = microphone_source_epoch.load(Ordering::Acquire);
@@ -963,6 +982,8 @@ fn recording_worker(
     while !stop.load(Ordering::Acquire) {
         let _ = tick.recv();
         if paused.load(Ordering::Acquire) {
+            system_peak.take();
+            microphone_peak.take();
             silence_monitor.suspend();
             let _ = drain_packets(&system_rx, |_| {});
             let _ = drain_packets(&microphone_rx, |_| {});
@@ -987,10 +1008,21 @@ fn recording_worker(
             system_audible |= contains_audible_audio(&packet.samples);
             mixer.push_system(packet);
         });
-        system_connected = system_health.lock().load(Ordering::Acquire);
+        {
+            let current_health = system_health.lock();
+            if !Arc::ptr_eq(&system_health_flag, &current_health) {
+                system_peak.take();
+                system_health_flag = Arc::clone(&current_health);
+            }
+        }
+        system_connected = system_health_flag.load(Ordering::Acquire);
+        if !system_connected {
+            system_peak.take();
+        }
         let microphone_is_enabled = microphone_enabled.load(Ordering::Acquire);
         let current_microphone_epoch = microphone_source_epoch.load(Ordering::Acquire);
         if current_microphone_epoch != microphone_epoch {
+            microphone_peak.take();
             silence_monitor.suspend();
             mixer.switch_microphone_source(
                 request.aec_mode,
@@ -1023,6 +1055,9 @@ fn recording_worker(
         });
         microphone_connected =
             microphone_is_enabled && microphone_health.lock().load(Ordering::Acquire);
+        if !microphone_connected {
+            microphone_peak.take();
+        }
         if let Some(target_name) = &silence_target_name
             && let Some(event) = observe_recording_silence(
                 &mut silence_monitor,
@@ -1059,6 +1094,12 @@ fn recording_worker(
 
         let (mixed, system_level, microphone_level) =
             mixer.next_frame(system_connected, microphone_connected);
+        if system_connected {
+            system_peak.observe(system_level);
+        }
+        if microphone_connected {
+            microphone_peak.observe(microphone_level);
+        }
         if let Err(error) = writer.push_frame(&mixed) {
             failure = Some(error);
             break;
@@ -1081,8 +1122,8 @@ fn recording_worker(
             let _ = app.emit(
                 "recording://levels",
                 LevelEvent {
-                    system: system_level,
-                    microphone: microphone_level,
+                    system: system_peak.take(),
+                    microphone: microphone_peak.take(),
                 },
             );
             emit_snapshot(&app, &snapshot);
@@ -1391,7 +1432,10 @@ fn command_result<T>(result: Result<T>) -> std::result::Result<T, String> {
     result.map_err(|error| format!("{error:#}"))
 }
 
-fn stop_in_background(app: &AppHandle, recorder: Arc<RecordingController>) {
+fn stop_in_background(
+    app: &AppHandle,
+    recorder: Arc<RecordingController>,
+) -> tauri::async_runtime::JoinHandle<()> {
     let stop_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Err(error) = recorder.stop(&stop_app) {
@@ -1402,7 +1446,7 @@ fn stop_in_background(app: &AppHandle, recorder: Arc<RecordingController>) {
             );
             recorder.set_error(&stop_app, "controller", "STOP_FAILED", &error);
         }
-    });
+    })
 }
 
 #[tauri::command]
@@ -2708,7 +2752,7 @@ fn register_shortcuts(app: &AppHandle, settings: &AppSettings) -> Result<()> {
     shortcuts.on_shortcut(settings.stop_shortcut.as_str(), |app, _, event| {
         if event.state == ShortcutState::Pressed {
             let state = app.state::<AppState>();
-            stop_in_background(app, Arc::clone(&state.recorder));
+            drop(stop_in_background(app, Arc::clone(&state.recorder)));
         }
     })?;
     Ok(())
@@ -2756,7 +2800,7 @@ fn create_tray(app: &tauri::App) -> Result<()> {
                     _ => {}
                 },
                 "stop" => {
-                    stop_in_background(app, Arc::clone(&state.recorder));
+                    drop(stop_in_background(app, Arc::clone(&state.recorder)));
                 }
                 "quit" => {
                     if state.runtime_active() {
@@ -3822,3 +3866,7 @@ mod tray_tests {
         assert_eq!(next_source_epoch(u64::MAX), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "controller_capture_tests.rs"]
+mod capture_regression_tests;
