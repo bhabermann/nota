@@ -8,6 +8,12 @@
   `.github/workflows/native.yml`, `.github/workflows/compliance.yml`,
   `.github/workflows/pr-gate.yml`
 
+## Capture regression checks
+
+Run `cargo test --locked --offline --manifest-path src-tauri/Cargo.toml capture_regression_tests` from an x64 Visual Studio developer shell. The meter tests use synthetic levels to verify that each source reports its peak for the current publication interval. The worker clears pending peaks on pause and clears the affected source on loss or replacement. It continues publishing at the existing 100 ms cadence.
+
+The Stop test drives the window command and the tray Stop handler while the synthetic recording worker is held before finalization. It checks for one completion, one recording after reopening SQLite, a decodable Ogg file with the test tone, and idle tray controls. The Tauri test creates no windows and opens no audio devices.
+
 ## Standard Verification
 
 The repository-level verification entry point is:
